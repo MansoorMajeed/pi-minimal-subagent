@@ -54,14 +54,12 @@ model-selection guidance.
 
 ## Background execution and controls
 
-Interactive TUI calls run in the background unless `async: false` is explicit.
-Omit `async` whenever meaningful independent parent work remains. Use
-`async: false` only when the next parent action requires the child result and no
-meaningful independent work remains:
+In the TUI, every call runs in the background and the model is not offered an
+`async` parameter. When the next step depends on a child, the parent ends its turn
+and the completion resumes it:
 
 ```ts
 subagent({ tasks: [{ agent: "scout", task: "Map the auth flow" }] })
-subagent({ tasks: [{ agent: "reviewer", task: "Review the diff" }], async: false })
 subagent({ action: "status" })
 subagent({ action: "status", id: "<exact-job-id>" })
 subagent({ action: "cancel", id: "<exact-job-id>" })
@@ -82,7 +80,7 @@ instructions.
 
 | Pi mode | Omitted `async` | `async: true` | `async: false` |
 |---|---|---|---|
-| TUI | Background receipt | Background receipt | Blocking result |
+| TUI (parameter not offered) | Background receipt | Background receipt | Background receipt |
 | RPC | Blocking result | Background receipt | Blocking result |
 | Print / JSON | Blocking result | Rejected before launch | Blocking result |
 
@@ -124,6 +122,16 @@ retains terminal results for the current session runtime. Human controls are als
 ```
 
 `/subagent-cancel all` cancels every active background job in this session runtime.
+In the TUI, pressing Escape twice within half a second does the same, without
+confirmation. The first press keeps its usual effect, such as stopping the parent.
+Presses that close a menu, dialog, or autocomplete list do not count. While jobs
+run this replaces Pi's own double-Escape shortcut (`/tree` by default). It needs
+Pi's editor or an extension editor based on `CustomEditor`. In a modal (vim-style)
+editor, an Escape that only leaves insert mode also counts as a press.
+
+When you stop jobs in the TUI, the parent gets a hidden context note naming them,
+so it does not wait for their results. The note does not start a turn.
+
 Outside the TUI (for example an RPC client), `/subagents` reports the active jobs as
 one plain-text notification (ID, state, each child's goal, progress and timing)
 instead of opening the picker.

@@ -40,6 +40,7 @@ const tuiModule = await import(pathToFileURL(path.join(dependencyRoot, "@earendi
 const minimalSubagentExtension = indexModule.default;
 const { BackgroundUI, RpcStatusWidget, rpcStatusLines, SubagentStatusComponent } = indexModule;
 const { createActivity } = activityModule;
+const { createDoubleEscape } = await import(pathToFileURL(path.join(harnessDir, "src", "double-escape.ts")).href);
 const { buildStatusRows } = layoutModule;
 const { visibleWidth } = tuiModule;
 
@@ -75,7 +76,7 @@ function registeredRuntime() {
 		else process.env[CHILD_MARKER] = previous;
 	}
 	assert.ok(tool);
-	return { tool, handlers, commands, messages, renderers };
+	return { get tool() { return tool; }, handlers, commands, messages, renderers };
 }
 
 function registeredTool(): any {
@@ -120,18 +121,36 @@ test("tool schema accepts an optional concise task label", () => {
 	assert.equal(taskProperties.label.description, "Concise display goal (e.g. 'Implement refresh-token rotation')");
 });
 
-test("tool guidance reserves blocking for immediately dependent work", () => {
-	const tool = registeredTool();
-	assert.match(tool.description, /omit `?async`?.*independent parent work/i);
-	assert.match(tool.description, /async:false only when.*requires the child result.*no meaningful independent work/i);
+test("the TUI tool offers no execution choice while other modes keep async", async () => {
+	const inMode = async (mode: string) => {
+		const runtime = registeredRuntime();
+		await runtime.handlers.get("session_start")?.[0]?.({ reason: "startup" }, { mode, sessionManager: { getSessionId: () => "schema" }, ui: {} });
+		return runtime.tool;
+	};
+	const tui = await inMode("tui");
+	assert.equal("async" in tui.parameters.properties, false);
+	assert.ok(tui.parameters.properties.tasks);
+	assert.doesNotMatch(tui.description, /async|blocking|RPC/i);
+	assert.match(tui.description, /always run in the background.*even when your next step needs the result.*end your turn/i);
+	for (const mode of ["rpc", "print", "json"]) {
+		const tool = await inMode(mode);
+		assert.ok(tool.parameters.properties.async);
+		assert.match(tool.description, /RPC mode, pass async:true/);
+	}
 });
 
-test("tool call header labels background and blocking execution", () => {
+test("tool call header reports how the call actually ran", () => {
 	const tool = registeredTool();
-	const background = tool.renderCall({ tasks: [{ agent: "scout" }] }, fakeTheme()).render(80).join("\n");
-	const blocking = tool.renderCall({ tasks: [{ agent: "scout" }], async: false }, fakeTheme()).render(80).join("\n");
-	assert.match(background, /\[background\]/i);
-	assert.match(blocking, /\[blocking\]/i);
+	const header = (args: any, state = {}) => tool.renderCall({ tasks: [{ agent: "scout" }], ...args }, fakeTheme(), { state });
+	assert.match(header({}).render(80).join("\n"), /\[background\]/);
+	for (const [backgroundReceipt, expected] of [[true, /\[background\]/], [undefined, /\[blocking\]/]] as const) {
+		const state = {};
+		const call = header({ async: false }, state);
+		assert.match(call.render(80).join("\n"), /\[background\]/, "nothing has blocked before a result");
+		const details = { runDir: "/tmp/run", jobId: "job", backgroundReceipt, activities: [createActivity("scout")] };
+		tool.renderResult({ content: [], details }, { expanded: false, isPartial: false }, fakeTheme(), { state });
+		assert.match(call.render(80).join("\n"), expected);
+	}
 });
 
 test("agent discovery includes the active guide without changing the tool description", { concurrency: false }, async () => {
@@ -298,7 +317,7 @@ test("expanded rendering exposes full tasks while running and preserves complete
 	assert.match(completedText, /completed child output/);
 });
 
-test("TUI defaults to background while non-TUI defaults to blocking and rejects explicit async", { concurrency: false }, async () => {
+test("TUI always runs in the background while non-TUI defaults to blocking and rejects explicit async", { concurrency: false }, async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-minsub-async-matrix-"));
 	const oldPath = process.env.PATH;
 	const binDir = fakePi(dir, `const message={role:"assistant",content:[{type:"text",text:"done"}]}; setTimeout(() => process.stdout.write(JSON.stringify({type:"agent_end",messages:[message]})+"\\n"), 80);`);
@@ -316,7 +335,9 @@ test("TUI defaults to background while non-TUI defaults to blocking and rejects 
 		assert.equal(receipt.details.results, undefined);
 		assert.equal(receipt.details.backgroundReceipt, true);
 
-		const blocking = await tool.execute("blocking-call", { tasks: [{ agent: "worker", task: "blocking" }], async: false }, undefined, undefined, ctx("tui"));
+		const overridden = await tool.execute("overridden-call", { tasks: [{ agent: "worker", task: "overridden" }], async: false }, undefined, undefined, ctx("tui"));
+		assert.equal(overridden.details.backgroundReceipt, true);
+		const blocking = await tool.execute("blocking-call", { tasks: [{ agent: "worker", task: "blocking" }], async: false }, undefined, undefined, ctx("rpc"));
 		assert.match(blocking.content[0].text, /worker — ok/i);
 		const printDefault = await tool.execute("print-call", { tasks: [{ agent: "worker", task: "print" }] }, undefined, undefined, ctx("print"));
 		assert.match(printDefault.content[0].text, /worker — ok/i);
@@ -559,6 +580,114 @@ test("outside the TUI, subagents lists active jobs as text and subagent-cancel a
 	}
 });
 
+test("Esc Esc in the TUI editor stops every job and tells the parent without starting a turn", { concurrency: false }, async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-minsub-escape-"));
+	const oldPath = process.env.PATH;
+	const binDir = fakePi(dir, `setTimeout(() => {}, 5_000);`);
+	process.env.PATH = `${binDir}${path.delimiter}${oldPath ?? ""}`;
+	const notifications: string[] = [];
+	let input: ((data: string) => any) | undefined;
+	let focused: any = {};
+	let idle = true;
+	let aborts = 0;
+	const editor = { actionHandlers: new Map(), isShowingAutocomplete: () => false };
+	const ctx = {
+		cwd: harnessDir,
+		mode: "tui",
+		isIdle: () => idle,
+		abort: () => { aborts++; },
+		modelRegistry: { getAvailable: () => [] },
+		sessionManager: { getSessionId: () => "escape" },
+		ui: {
+			notify: (text: string) => notifications.push(text),
+			onTerminalInput: (handler: any) => { input = handler; return () => { input = undefined; }; },
+			setWidget: (_id: string, factory: any) => factory?.({ requestRender() {}, getFocusedComponent: () => focused }, fakeTheme()),
+		},
+	};
+	try {
+		const { tool, handlers, commands, messages } = registeredRuntime();
+		await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+		const launch = async (label: string) => (await tool.execute(label, { tasks: [{ agent: "worker", label, task: label }] }, undefined, undefined, ctx)).details.jobId;
+		const stopped = async (id: string) => {
+			for (let i = 0; i < 100; i++) {
+				if ((await tool.execute("s", { action: "status", id }, undefined, undefined, ctx)).details.state === "terminal") return;
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+			assert.fail(`${id} did not stop`);
+		};
+		const ids = [await launch("First goal"), await launch("Second goal")];
+
+		input!("\x1b"); input!("\x1b");
+		assert.equal(messages.length, 0, "presses in a menu are ignored");
+		focused = editor;
+		assert.equal(input!("\x1b"), undefined);
+		assert.deepEqual(input!("\x1b"), { consume: true });
+		assert.equal(messages.length, 1, "the note does not wait for children to exit");
+		assert.deepEqual(messages[0].options, { triggerTurn: false });
+		for (const text of [...ids, "First goal", "Second goal"]) assert.ok(messages[0].message.content.includes(text));
+		assert.match(notifications[0], /Stopping 2 subagent jobs/);
+		for (const id of ids) await stopped(id);
+		assert.deepEqual(input!("\x1b"), { consume: true }, "a third press stays swallowed after the widget is gone");
+
+		const single = await launch("Third goal");
+		await commands.get("subagent-cancel").handler(single, ctx);
+		assert.equal(messages.length, 2);
+		assert.ok(messages[1].message.content.includes(single));
+		await commands.get("subagent-cancel").handler(single, ctx);
+		assert.equal(messages.length, 2, "an already finished job adds no note");
+
+		await launch("Fourth goal");
+		await commands.get("subagent-cancel").handler("all", ctx);
+		assert.equal(messages.length, 3);
+		assert.match(messages[2].message.content, /Fourth goal/);
+		assert.equal(aborts, 0);
+
+		// A completion delivered between the presses can start a new parent turn.
+		await launch("Fifth goal");
+		await new Promise((resolve) => setTimeout(resolve, 510));
+		input!("\x1b");
+		idle = false;
+		assert.deepEqual(input!("\x1b"), { consume: true });
+		assert.equal(aborts, 1);
+		idle = true;
+		await handlers.get("session_shutdown")?.[0]?.({ reason: "quit" }, ctx);
+		assert.equal(input, undefined);
+	} finally {
+		process.env.PATH = oldPath;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("only two quick editor presses count as Esc Esc, and a third cannot reach Pi's shortcut", () => {
+	let now = 1_000;
+	let active = true;
+	let ready = true;
+	let stops = 0;
+	const press = createDoubleEscape({ isActive: () => active, isEditorReady: () => ready, onDoubleEscape: () => { stops++; active = false; }, now: () => now });
+	const esc = "\x1b";
+	const consumed = { consume: true };
+
+	press(esc); now += 500;
+	assert.equal(press(esc), undefined, "too slow");
+	now += 1_000;
+	press(esc);
+	assert.equal(press("\x1b[27;1:3u"), undefined, "key release");
+	assert.equal(press("\x1b[27;1:2u"), undefined, "held key");
+	assert.equal(press("a"), undefined);
+	assert.equal(stops, 0);
+	ready = false; press(esc); ready = true;
+	assert.equal(press(esc), undefined, "a press that closed a menu does not count");
+	now += 100;
+	assert.deepEqual(press(esc), consumed);
+	assert.equal(stops, 1);
+	now += 100;
+	assert.deepEqual(press(esc), consumed, "third press");
+	now += 500;
+	assert.equal(press(esc), undefined);
+	assert.equal(press(esc), undefined, "Pi keeps its shortcut when nothing is running");
+	assert.equal(stops, 1);
+});
+
 test("a task cwd sets the child's working directory and must be an existing absolute directory", { concurrency: false }, async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-minsub-task-cwd-"));
 	const project = path.join(dir, "project");
@@ -672,7 +801,7 @@ test("session replacement warns without cancelling until committed shutdown", { 
 	}
 });
 
-test("background completion delivers one goal-attributed follow-up while blocking calls and cancellation do not", { concurrency: false }, async () => {
+test("background completion delivers one goal-attributed follow-up while model cancellation does not", { concurrency: false }, async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-minsub-async-delivery-"));
 	const oldPath = process.env.PATH;
 	const binDir = fakePi(dir, `const task=process.argv.at(-1); if(task.includes("long")) setTimeout(()=>{},1_000); else { const text=task.includes("failure")?"":"answer"; const message={role:"assistant",content:text?[{type:"text",text}]:[]}; process.stdout.write(JSON.stringify({type:"agent_end",messages:[message]})+"\\n"); process.exit(task.includes("failure")?1:0); }`);
@@ -698,8 +827,6 @@ test("background completion delivers one goal-attributed follow-up while blockin
 		assert.deepEqual(messages[0].message.details.activities.map((item: any) => item.task), ["first", "failure"]);
 		assert.ok(renderers.has("minimal-subagent-complete"));
 
-		await tool.execute("blocking", { tasks: [{ agent: "worker", task: "blocking" }], async: false }, undefined, undefined, ctx);
-		assert.equal(messages.length, 1);
 		const cancelled = await tool.execute("cancelled", { tasks: [{ agent: "worker", task: "long" }] }, undefined, undefined, ctx);
 		await tool.execute("cancel", { action: "cancel", id: cancelled.details.jobId }, undefined, undefined, ctx);
 		await new Promise((resolve) => setTimeout(resolve, 20));
@@ -979,7 +1106,7 @@ test("background widget mounts once, repaints in place, bounds cards, and unmoun
 		const component = widgets[0][1]({ requestRender: () => { renders++; } }, fakeTheme());
 		const lines = component.render(36);
 		assert.equal(lines.length, 14);
-		assert.equal(lines[0], "Background · 3 run · 1 queued");
+		assert.match(lines[0], /^Background · 3 run · 1 queued/);
 		assert.equal(lines.filter((line: string) => line.includes("job-one")).length, 1);
 		assert.equal(lines.some((line: string) => line.includes("job-two")), false);
 		assert.ok(lines.every((line: string) => visibleWidth(line) <= 36));
@@ -1013,7 +1140,7 @@ test("background widget groups displayed cards under one header per job", () => 
 	const component = widgets[0][1]({ requestRender() {} }, fakeTheme());
 	const lines = component.render(80);
 
-	assert.equal(lines[0], "Background · 2 run · 0 queued");
+	assert.equal(lines[0], "Background · 2 run · 0 queued · esc esc to stop");
 	assert.equal(lines.filter((line: string) => line.includes("job-one")).length, 1);
 	assert.equal(lines.filter((line: string) => line.includes("job-two")).length, 1);
 	const firstHeader = lines.findIndex((line: string) => line.includes("job-one"));

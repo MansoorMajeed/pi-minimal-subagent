@@ -14,7 +14,8 @@ import { discoverAgents, type AgentConfig } from "./agents.ts";
 import { BackgroundUI, RpcStatusWidget, rpcStatusLines } from "./background-ui.ts";
 import { isMinimalSubagentChild } from "./child-boundary.ts";
 import { loadChildAppendPrompt, loadChildExtensions, loadChildTools, withAppendPrompt, withHostTools } from "./child-prompt.ts";
-import { JobRegistry, type JobHandle } from "./jobs.ts";
+import { createDoubleEscape } from "./double-escape.ts";
+import { JobRegistry, type JobHandle, type JobSnapshot } from "./jobs.ts";
 import { showJobPicker } from "./job-ui.ts";
 import { loadModelGuide, searchModels } from "./model-guidance.ts";
 import { summarize } from "./result-summary.ts";
@@ -26,12 +27,11 @@ export { BackgroundUI, RpcStatusWidget, rpcStatusLines, SubagentStatusComponent 
 
 const MAX_TASKS = 8;
 
-const ToolParams = Type.Object({
+const tuiParams = {
 	action: Type.Optional(
 		Type.String({ description: "'list': agents/guidance. 'models': model search. 'status'/'cancel': exact-ID background controls. Omit to run tasks." }),
 	),
 	query: Type.Optional(Type.String({ description: "Required for 'models': name or provider/model ID substring (e.g. 'luna'); at most 50 matches.", minLength: 1 })),
-	async: Type.Optional(Type.Boolean({ description: "Background execution. Defaults true in TUI and false elsewhere; explicit true also runs in the background in RPC mode. false always blocks." })),
 	id: Type.Optional(Type.String({ description: "Exact background job ID for status or cancel." })),
 	tasks: Type.Optional(
 		Type.Array(
@@ -45,6 +45,11 @@ const ToolParams = Type.Object({
 			{ description: "One entry per subagent. Multiple entries run concurrently.", minItems: 1, maxItems: MAX_TASKS },
 		),
 	),
+};
+const TuiToolParams = Type.Object(tuiParams);
+const ToolParams = Type.Object({
+	...tuiParams,
+	async: Type.Optional(Type.Boolean({ description: "Background execution, RPC mode only. Defaults to false, which blocks until every child finishes." })),
 });
 
 function slug(s: string): string {
@@ -108,6 +113,38 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 	let backgroundUI: BackgroundUI | undefined;
 	let rpcStatus: RpcStatusWidget | undefined;
 	let unsubscribeBackground: (() => void) | undefined;
+	let unsubscribeInput: (() => void) | undefined;
+
+	// Cancelled jobs send no completion, so without this the parent keeps expecting one.
+	const noteUserCancellation = (cancelled: JobSnapshot[]) => {
+		if (runtimeContext?.mode !== "tui" || cancelled.length === 0) return;
+		const list = cancelled.map((job) => `- ${job.id}: ${job.activities.map((activity) => activity.goal).join("; ")}`).join("\n");
+		pi.sendMessage(
+			{
+				customType: "minimal-subagent-cancelled",
+				content: `The user stopped these background subagent jobs. No completion will arrive for them; file edits are not undone. Do not relaunch them unless the user asks. Partial results are available through exact-ID status.\n${list}`,
+				display: false,
+			},
+			{ triggerTurn: false },
+		);
+	};
+	const stoppableJobs = () => jobs.listActiveBackground().filter((job) => !job.cancelRequested);
+	const cancelAll = async (ui: any) => {
+		const active = jobs.listActiveBackground();
+		if (!active.length) {
+			ui.notify(NO_ACTIVE_JOBS, "info");
+			return;
+		}
+		const stopping = stoppableJobs();
+		const pending = active.map((job) => jobs.cancel(job.id));
+		noteUserCancellation(stopping);
+		const settled = await Promise.allSettled(pending);
+		const failures = settled.flatMap((result, index) =>
+			result.status === "rejected" ? [`${active[index].id}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`] : []);
+		const cancelled = settled.filter((result) => result.status === "fulfilled" && result.value.disposition !== "already-terminal").length;
+		const message = `Cancelled ${cancelled} subagent job${cancelled === 1 ? "" : "s"}; file edits are not undone.`;
+		ui.notify(failures.length ? `${message}\nFailed to cancel:\n${failures.join("\n")}` : message, failures.length ? "error" : "info");
+	};
 
 	const flushPendingDeliveries = () => {
 		if (!runtimeAlive || runtimeContext?.isIdle?.() !== true) return;
@@ -165,10 +202,26 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 		completionSubmitted = new Set();
 		deliveryErrors = new Map();
 		pendingDeliveries = new Map();
+		// The mode is unknown at load time; in the TUI, replace the tool with one that has no async choice.
+		if (ctx.mode === "tui") registerSubagentTool(true);
 		if (ctx.mode === "tui" && typeof ctx.ui.setWidget === "function") {
 			backgroundUI = new BackgroundUI(ctx.ui);
 			const ownedJobs = jobs;
 			unsubscribeBackground = jobs.subscribe(() => backgroundUI?.update(ownedJobs.listActiveBackground()));
+			unsubscribeInput = ctx.ui.onTerminalInput?.(createDoubleEscape({
+				isActive: () => stoppableJobs().length > 0,
+				isEditorReady: () => backgroundUI?.isEditorReady() ?? false,
+				onDoubleEscape: () => {
+					const count = stoppableJobs().length;
+					// A completion delivered after the first press may have started a new parent turn.
+					if (!ctx.isIdle()) ctx.abort();
+					ctx.ui.notify(`Stopping ${count} subagent job${count === 1 ? "" : "s"}…`, "info");
+					cancelAll({ notify: (text: string, type: any) => { if (runtimeAlive && jobs === ownedJobs) ctx.ui.notify(text, type); } })
+						.catch((error) => {
+							if (runtimeAlive && jobs === ownedJobs) ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+						});
+				},
+			}));
 		} else if (ctx.mode === "rpc" && ctx.hasUI && typeof ctx.ui?.setWidget === "function") {
 			const ownedJobs = jobs;
 			const status = new RpcStatusWidget(ctx.ui, () => ownedJobs.listActiveBackground());
@@ -199,6 +252,8 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 		runtimeContext = undefined;
 		unsubscribeBackground?.();
 		unsubscribeBackground = undefined;
+		unsubscribeInput?.();
+		unsubscribeInput = undefined;
 		backgroundUI?.dispose();
 		backgroundUI = undefined;
 		rpcStatus?.dispose();
@@ -213,7 +268,7 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(activeJobsText(), "info");
 				return;
 			}
-			await showJobPicker(ctx, jobs, commandUIAbort.signal);
+			await showJobPicker(ctx, jobs, commandUIAbort.signal, (job) => noteUserCancellation([job]));
 		},
 	});
 	pi.registerCommand("subagent-cancel", {
@@ -225,21 +280,14 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 				return;
 			}
 			if (id === "all") {
-				const active = jobs.listActiveBackground();
-				if (!active.length) {
-					ctx.ui.notify(NO_ACTIVE_JOBS, "info");
-					return;
-				}
-				const settled = await Promise.allSettled(active.map((job) => jobs.cancel(job.id)));
-				const failures = settled.flatMap((result, index) =>
-					result.status === "rejected" ? [`${active[index].id}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`] : []);
-				const cancelled = settled.filter((result) => result.status === "fulfilled" && result.value.disposition !== "already-terminal").length;
-				const message = `Cancelled ${cancelled} subagent job${cancelled === 1 ? "" : "s"}; file edits are not undone.`;
-				ctx.ui.notify(failures.length ? `${message}\nFailed to cancel:\n${failures.join("\n")}` : message, failures.length ? "error" : "info");
+				await cancelAll(ctx.ui);
 				return;
 			}
 			try {
-				const { disposition } = await jobs.cancel(id);
+				const stopping = stoppableJobs().filter((job) => job.id === id);
+				const cancellation = jobs.cancel(id);
+				noteUserCancellation(stopping);
+				const { disposition } = await cancellation;
 				const message = disposition === "cancelled"
 					? `Subagent job ${id} cancelled; file edits are not undone.`
 					: disposition === "already-cancelling"
@@ -281,21 +329,24 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 		return new SubagentStatusComponent(buildStatusRows(details.activities), summarize(details.results ?? []), theme);
 	});
 
-	pi.registerTool({
+	const registerSubagentTool = (tui: boolean) => pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
 		description:
-			"Fan out one or more focused child agents. In TUI, omit `async` whenever meaningful independent parent work remains. Use async:false only when the next parent action requires the child result and no meaningful independent work remains. " +
-			"In RPC mode, pass async:true to run in the background; completion arrives as a follow-up turn once the session is idle. " +
+			"Fan out one or more focused child agents. " +
+			(tui
+				? "Launches always run in the background, even when your next step needs the result: end your turn and the completion will resume you. "
+				: "Calls block until every child finishes. In RPC mode, pass async:true to run in the background; completion arrives as a follow-up turn once the session is idle. ") +
 			"Each task names an agent and a concrete instruction; multiple tasks run concurrently. " +
 			"Children cannot see the parent conversation, so make every task self-contained. " +
 			"Set a per-task `model` to use a faster/cheaper model for lighter work (e.g. a small model for recon, a stronger one for review). " +
 			"Background completion arrives automatically: continue independent work, or briefly acknowledge and yield without polling. " +
 			"For dependent work, wait for that completion and bake its result into the next self-contained call. Use status/cancel with an exact job ID. " +
-			"Avoid overlapping file writers. Explicit blocking calls stream compact live activity in the tool result. " +
+			"Avoid overlapping file writers. " +
+			(tui ? "" : "Blocking calls stream compact live activity in the tool result. ") +
 			"Use { action: 'list' } for agents and model-selection guidance before picking. " +
 			"Resolve model IDs with { action: 'models', query: 'name' }; searches are bounded to 50 matches and 50KB.",
-		parameters: ToolParams,
+		parameters: (tui ? TuiToolParams : ToolParams) as typeof ToolParams,
 
 		async execute(_id, params, signal, onUpdate, ctx) {
 			const allowedActions = new Set(["list", "models", "status", "cancel"]);
@@ -391,7 +442,7 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 			const appendPrompt = loadChildAppendPrompt();
 			const hostExtensions = loadChildExtensions();
 			const hostTools = loadChildTools();
-			const background = params.async ?? ctx.mode === "tui";
+			const background = ctx.mode === "tui" || params.async === true;
 			if (params.async === true && ctx.mode !== "tui" && ctx.mode !== "rpc") {
 				throw new Error("Background subagents require an interactive or RPC runtime; print and JSON modes exit after one prompt, so use blocking execution (async:false or omit async).");
 			}
@@ -523,22 +574,29 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 			};
 		},
 
-		renderCall(args: any, theme: any) {
+		renderCall(args: any, theme: any, context: any) {
 			if (args?.action) {
 				return new Text(`${theme.fg("toolTitle", theme.bold("subagent "))}${sanitizeTerminalText(args.action)}`, 0, 0);
 			}
 			const n = args?.tasks?.length ?? 0;
 			const names = (args?.tasks ?? []).map((t: any) => sanitizeTerminalText(t.agent)).join(", ");
-			const mode = args?.async === false ? "blocking" : "background";
-			return new Text(
-				`${theme.fg("toolTitle", theme.bold("subagent "))}${theme.fg("accent", `×${n}`)}${names ? ` (${names})` : ""} ${theme.fg("dim", `[${mode}]`)}`,
-				0,
-				0,
-			);
+			return {
+				render(width: number) {
+					// Older TUI calls could block; new ones ignore async:false.
+					const mode = args?.async === false && context?.state?.ranWithoutReceipt ? "blocking" : "background";
+					return new Text(
+						`${theme.fg("toolTitle", theme.bold("subagent "))}${theme.fg("accent", `×${n}`)}${names ? ` (${names})` : ""} ${theme.fg("dim", `[${mode}]`)}`,
+						0,
+						0,
+					).render(width);
+				},
+				invalidate() {},
+			};
 		},
 
-		renderResult(result: any, { expanded, isPartial }: any, theme: any) {
+		renderResult(result: any, { expanded, isPartial }: any, theme: any, context: any) {
 			const details = result.details as SubagentDetails | undefined;
+			if (context?.state && details?.activities && !details.backgroundReceipt) context.state.ranWithoutReceipt = true;
 			if (details?.backgroundReceipt) {
 				return {
 					render(width: number) {
@@ -582,4 +640,5 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 			return new SubagentStatusComponent(buildStatusRows(details.activities), output, theme);
 		},
 	});
+	registerSubagentTool(false);
 }
