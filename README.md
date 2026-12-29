@@ -126,7 +126,8 @@ In the TUI, pressing Escape twice within half a second does the same, without
 confirmation. The first press keeps its usual effect, such as stopping the parent.
 Presses that close a menu, dialog, or autocomplete list do not count. While jobs
 run this replaces Pi's own double-Escape shortcut (`/tree` by default). It needs
-Pi's editor or an extension editor based on `CustomEditor`.
+Pi's editor or an extension editor based on `CustomEditor`. In a modal (vim-style)
+editor, an Escape that only leaves insert mode also counts as a press.
 
 When you stop jobs in the TUI, the parent gets a hidden context note naming them,
 so it does not wait for their results. The note does not start a turn.

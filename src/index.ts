@@ -213,6 +213,8 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 				isEditorReady: () => backgroundUI?.isEditorReady() ?? false,
 				onDoubleEscape: () => {
 					const count = stoppableJobs().length;
+					// A completion delivered after the first press may have started a new parent turn.
+					if (!ctx.isIdle()) ctx.abort();
 					ctx.ui.notify(`Stopping ${count} subagent job${count === 1 ? "" : "s"}…`, "info");
 					cancelAll({ notify: (text: string, type: any) => { if (runtimeAlive && jobs === ownedJobs) ctx.ui.notify(text, type); } })
 						.catch((error) => {
@@ -580,8 +582,8 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 			const names = (args?.tasks ?? []).map((t: any) => sanitizeTerminalText(t.agent)).join(", ");
 			return {
 				render(width: number) {
-					// Older TUI calls could block; a receipt proves this one did not.
-					const mode = args?.async === false && !context?.state?.backgroundReceipt ? "blocking" : "background";
+					// Older TUI calls could block; new ones ignore async:false.
+					const mode = args?.async === false && context?.state?.ranWithoutReceipt ? "blocking" : "background";
 					return new Text(
 						`${theme.fg("toolTitle", theme.bold("subagent "))}${theme.fg("accent", `×${n}`)}${names ? ` (${names})` : ""} ${theme.fg("dim", `[${mode}]`)}`,
 						0,
@@ -594,8 +596,8 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 
 		renderResult(result: any, { expanded, isPartial }: any, theme: any, context: any) {
 			const details = result.details as SubagentDetails | undefined;
+			if (context?.state && details?.activities && !details.backgroundReceipt) context.state.ranWithoutReceipt = true;
 			if (details?.backgroundReceipt) {
-				if (context?.state) context.state.backgroundReceipt = true;
 				return {
 					render(width: number) {
 						const count = details.activities.length;

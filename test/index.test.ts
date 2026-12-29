@@ -143,12 +143,14 @@ test("tool call header reports how the call actually ran", () => {
 	const tool = registeredTool();
 	const header = (args: any, state = {}) => tool.renderCall({ tasks: [{ agent: "scout" }], ...args }, fakeTheme(), { state });
 	assert.match(header({}).render(80).join("\n"), /\[background\]/);
-	assert.match(header({ async: false }).render(80).join("\n"), /\[blocking\]/);
-	const state = {};
-	const overridden = header({ async: false }, state);
-	const details = { runDir: "/tmp/run", jobId: "job", backgroundReceipt: true, activities: [createActivity("scout")] };
-	tool.renderResult({ content: [], details }, { expanded: false, isPartial: false }, fakeTheme(), { state });
-	assert.match(overridden.render(80).join("\n"), /\[background\]/);
+	for (const [backgroundReceipt, expected] of [[true, /\[background\]/], [undefined, /\[blocking\]/]] as const) {
+		const state = {};
+		const call = header({ async: false }, state);
+		assert.match(call.render(80).join("\n"), /\[background\]/, "nothing has blocked before a result");
+		const details = { runDir: "/tmp/run", jobId: "job", backgroundReceipt, activities: [createActivity("scout")] };
+		tool.renderResult({ content: [], details }, { expanded: false, isPartial: false }, fakeTheme(), { state });
+		assert.match(call.render(80).join("\n"), expected);
+	}
 });
 
 test("agent discovery includes the active guide without changing the tool description", { concurrency: false }, async () => {
@@ -586,11 +588,14 @@ test("Esc Esc in the TUI editor stops every job and tells the parent without sta
 	const notifications: string[] = [];
 	let input: ((data: string) => any) | undefined;
 	let focused: any = {};
+	let idle = true;
+	let aborts = 0;
 	const editor = { actionHandlers: new Map(), isShowingAutocomplete: () => false };
 	const ctx = {
 		cwd: harnessDir,
 		mode: "tui",
-		isIdle: () => true,
+		isIdle: () => idle,
+		abort: () => { aborts++; },
 		modelRegistry: { getAvailable: () => [] },
 		sessionManager: { getSessionId: () => "escape" },
 		ui: {
@@ -630,6 +635,21 @@ test("Esc Esc in the TUI editor stops every job and tells the parent without sta
 		assert.ok(messages[1].message.content.includes(single));
 		await commands.get("subagent-cancel").handler(single, ctx);
 		assert.equal(messages.length, 2, "an already finished job adds no note");
+
+		await launch("Fourth goal");
+		await commands.get("subagent-cancel").handler("all", ctx);
+		assert.equal(messages.length, 3);
+		assert.match(messages[2].message.content, /Fourth goal/);
+		assert.equal(aborts, 0);
+
+		// A completion delivered between the presses can start a new parent turn.
+		await launch("Fifth goal");
+		await new Promise((resolve) => setTimeout(resolve, 510));
+		input!("\x1b");
+		idle = false;
+		assert.deepEqual(input!("\x1b"), { consume: true });
+		assert.equal(aborts, 1);
+		idle = true;
 		await handlers.get("session_shutdown")?.[0]?.({ reason: "quit" }, ctx);
 		assert.equal(input, undefined);
 	} finally {
