@@ -179,7 +179,7 @@ async function showDetails(ctx: ExtensionCommandContext, job: JobSnapshot, signa
 	}, undefined);
 }
 
-export async function showJobPicker(ctx: ExtensionCommandContext, jobs: JobRegistry, signal: AbortSignal): Promise<void> {
+export async function showJobPicker(ctx: ExtensionCommandContext, jobs: JobRegistry, signal: AbortSignal, onCancel?: (job: JobSnapshot) => void): Promise<void> {
 	if (signal.aborted) return;
 	try {
 		if (ctx.mode !== "tui") {
@@ -213,6 +213,7 @@ export async function showJobPicker(ctx: ExtensionCommandContext, jobs: JobRegis
 		const current = jobs.get(id);
 		if (!current || current.state === "terminal") { ctx.ui.notify(`Job ${id} already finished`, "info"); return; }
 		if (current.state === "cancelling") { ctx.ui.notify(`Job ${id} is already cancelling`, "info"); return; }
+		onCancel?.(current);
 		const cancellation = await jobs.cancel(id);
 		if (signal.aborted) return;
 		if (cancellation.results.length > 0 && cancellation.results.every((result) => result.activity.state !== "aborted")) {

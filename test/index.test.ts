@@ -40,6 +40,7 @@ const tuiModule = await import(pathToFileURL(path.join(dependencyRoot, "@earendi
 const minimalSubagentExtension = indexModule.default;
 const { BackgroundUI, RpcStatusWidget, rpcStatusLines, SubagentStatusComponent } = indexModule;
 const { createActivity } = activityModule;
+const { createDoubleEscape } = await import(pathToFileURL(path.join(harnessDir, "src", "double-escape.ts")).href);
 const { buildStatusRows } = layoutModule;
 const { visibleWidth } = tuiModule;
 
@@ -577,6 +578,96 @@ test("outside the TUI, subagents lists active jobs as text and subagent-cancel a
 	}
 });
 
+test("Esc Esc in the TUI editor stops every job and tells the parent without starting a turn", { concurrency: false }, async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-minsub-escape-"));
+	const oldPath = process.env.PATH;
+	const binDir = fakePi(dir, `setTimeout(() => {}, 5_000);`);
+	process.env.PATH = `${binDir}${path.delimiter}${oldPath ?? ""}`;
+	const notifications: string[] = [];
+	let input: ((data: string) => any) | undefined;
+	let focused: any = {};
+	const editor = { actionHandlers: new Map(), isShowingAutocomplete: () => false };
+	const ctx = {
+		cwd: harnessDir,
+		mode: "tui",
+		isIdle: () => true,
+		modelRegistry: { getAvailable: () => [] },
+		sessionManager: { getSessionId: () => "escape" },
+		ui: {
+			notify: (text: string) => notifications.push(text),
+			onTerminalInput: (handler: any) => { input = handler; return () => { input = undefined; }; },
+			setWidget: (_id: string, factory: any) => factory?.({ requestRender() {}, getFocusedComponent: () => focused }, fakeTheme()),
+		},
+	};
+	try {
+		const { tool, handlers, commands, messages } = registeredRuntime();
+		await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+		const launch = async (label: string) => (await tool.execute(label, { tasks: [{ agent: "worker", label, task: label }] }, undefined, undefined, ctx)).details.jobId;
+		const stopped = async (id: string) => {
+			for (let i = 0; i < 100; i++) {
+				if ((await tool.execute("s", { action: "status", id }, undefined, undefined, ctx)).details.state === "terminal") return;
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+			assert.fail(`${id} did not stop`);
+		};
+		const ids = [await launch("First goal"), await launch("Second goal")];
+
+		input!("\x1b"); input!("\x1b");
+		assert.equal(messages.length, 0, "presses in a menu are ignored");
+		focused = editor;
+		assert.equal(input!("\x1b"), undefined);
+		assert.deepEqual(input!("\x1b"), { consume: true });
+		assert.equal(messages.length, 1, "the note does not wait for children to exit");
+		assert.deepEqual(messages[0].options, { triggerTurn: false });
+		for (const text of [...ids, "First goal", "Second goal"]) assert.ok(messages[0].message.content.includes(text));
+		assert.match(notifications[0], /Stopping 2 subagent jobs/);
+		for (const id of ids) await stopped(id);
+		assert.deepEqual(input!("\x1b"), { consume: true }, "a third press stays swallowed after the widget is gone");
+
+		const single = await launch("Third goal");
+		await commands.get("subagent-cancel").handler(single, ctx);
+		assert.equal(messages.length, 2);
+		assert.ok(messages[1].message.content.includes(single));
+		await commands.get("subagent-cancel").handler(single, ctx);
+		assert.equal(messages.length, 2, "an already finished job adds no note");
+		await handlers.get("session_shutdown")?.[0]?.({ reason: "quit" }, ctx);
+		assert.equal(input, undefined);
+	} finally {
+		process.env.PATH = oldPath;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("only two quick editor presses count as Esc Esc, and a third cannot reach Pi's shortcut", () => {
+	let now = 1_000;
+	let active = true;
+	let ready = true;
+	let stops = 0;
+	const press = createDoubleEscape({ isActive: () => active, isEditorReady: () => ready, onDoubleEscape: () => { stops++; active = false; }, now: () => now });
+	const esc = "\x1b";
+	const consumed = { consume: true };
+
+	press(esc); now += 500;
+	assert.equal(press(esc), undefined, "too slow");
+	now += 1_000;
+	press(esc);
+	assert.equal(press("\x1b[27;1:3u"), undefined, "key release");
+	assert.equal(press("\x1b[27;1:2u"), undefined, "held key");
+	assert.equal(press("a"), undefined);
+	assert.equal(stops, 0);
+	ready = false; press(esc); ready = true;
+	assert.equal(press(esc), undefined, "a press that closed a menu does not count");
+	now += 100;
+	assert.deepEqual(press(esc), consumed);
+	assert.equal(stops, 1);
+	now += 100;
+	assert.deepEqual(press(esc), consumed, "third press");
+	now += 500;
+	assert.equal(press(esc), undefined);
+	assert.equal(press(esc), undefined, "Pi keeps its shortcut when nothing is running");
+	assert.equal(stops, 1);
+});
+
 test("a task cwd sets the child's working directory and must be an existing absolute directory", { concurrency: false }, async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-minsub-task-cwd-"));
 	const project = path.join(dir, "project");
@@ -995,7 +1086,7 @@ test("background widget mounts once, repaints in place, bounds cards, and unmoun
 		const component = widgets[0][1]({ requestRender: () => { renders++; } }, fakeTheme());
 		const lines = component.render(36);
 		assert.equal(lines.length, 14);
-		assert.equal(lines[0], "Background · 3 run · 1 queued");
+		assert.match(lines[0], /^Background · 3 run · 1 queued/);
 		assert.equal(lines.filter((line: string) => line.includes("job-one")).length, 1);
 		assert.equal(lines.some((line: string) => line.includes("job-two")), false);
 		assert.ok(lines.every((line: string) => visibleWidth(line) <= 36));
@@ -1029,7 +1120,7 @@ test("background widget groups displayed cards under one header per job", () => 
 	const component = widgets[0][1]({ requestRender() {} }, fakeTheme());
 	const lines = component.render(80);
 
-	assert.equal(lines[0], "Background · 2 run · 0 queued");
+	assert.equal(lines[0], "Background · 2 run · 0 queued · esc esc to stop");
 	assert.equal(lines.filter((line: string) => line.includes("job-one")).length, 1);
 	assert.equal(lines.filter((line: string) => line.includes("job-two")).length, 1);
 	const firstHeader = lines.findIndex((line: string) => line.includes("job-one"));

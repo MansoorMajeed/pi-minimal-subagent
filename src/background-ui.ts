@@ -28,7 +28,8 @@ class BackgroundStatusComponent implements Component {
 		const running = all.filter(({ activity }) => activity.state === "running");
 		const queued = all.filter(({ activity }) => activity.state === "queued");
 		const shown = (running.length > 0 ? running : queued).slice(0, 2);
-		const header = `Background · ${running.length} run · ${queued.length} queued`;
+		const hint = jobs.every((job) => job.cancelRequested) ? "stopping" : "esc esc to stop";
+		const header = `Background · ${running.length} run · ${queued.length} queued · ${hint}`;
 		const lines = [truncateToWidth(this.theme.fg("dim", header), available, "…")];
 		let previousJobId: string | undefined;
 		for (const { job, activity } of shown) {
@@ -77,10 +78,18 @@ export class BackgroundUI {
 		}
 	}
 
+	/** Whether Escape would reach Pi's editor rather than a menu, dialog, or autocomplete list. */
+	isEditorReady(): boolean {
+		const focused = this.tui?.getFocusedComponent?.();
+		// Pi recognizes its editor the same way: instanceof fails across extension module boundaries.
+		return focused?.actionHandlers instanceof Map && !focused.isShowingAutocomplete?.();
+	}
+
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.unmount();
+		this.tui = undefined;
 	}
 
 	private unmount(): void {
@@ -88,7 +97,6 @@ export class BackgroundUI {
 			clearInterval(this.clock);
 			this.clock = undefined;
 		}
-		this.tui = undefined;
 		if (this.mounted) {
 			this.mounted = false;
 			this.ui.setWidget(WIDGET_ID, undefined);

@@ -14,7 +14,8 @@ import { discoverAgents, type AgentConfig } from "./agents.ts";
 import { BackgroundUI, RpcStatusWidget, rpcStatusLines } from "./background-ui.ts";
 import { isMinimalSubagentChild } from "./child-boundary.ts";
 import { loadChildAppendPrompt, loadChildExtensions, loadChildTools, withAppendPrompt, withHostTools } from "./child-prompt.ts";
-import { JobRegistry, type JobHandle } from "./jobs.ts";
+import { createDoubleEscape } from "./double-escape.ts";
+import { JobRegistry, type JobHandle, type JobSnapshot } from "./jobs.ts";
 import { showJobPicker } from "./job-ui.ts";
 import { loadModelGuide, searchModels } from "./model-guidance.ts";
 import { summarize } from "./result-summary.ts";
@@ -112,6 +113,38 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 	let backgroundUI: BackgroundUI | undefined;
 	let rpcStatus: RpcStatusWidget | undefined;
 	let unsubscribeBackground: (() => void) | undefined;
+	let unsubscribeInput: (() => void) | undefined;
+
+	// Cancelled jobs send no completion, so without this the parent keeps expecting one.
+	const noteUserCancellation = (cancelled: JobSnapshot[]) => {
+		if (runtimeContext?.mode !== "tui" || cancelled.length === 0) return;
+		const list = cancelled.map((job) => `- ${job.id}: ${job.activities.map((activity) => activity.goal).join("; ")}`).join("\n");
+		pi.sendMessage(
+			{
+				customType: "minimal-subagent-cancelled",
+				content: `The user stopped these background subagent jobs. No completion will arrive for them; file edits are not undone. Do not relaunch them unless the user asks. Partial results are available through exact-ID status.\n${list}`,
+				display: false,
+			},
+			{ triggerTurn: false },
+		);
+	};
+	const stoppableJobs = () => jobs.listActiveBackground().filter((job) => !job.cancelRequested);
+	const cancelAll = async (ui: any) => {
+		const active = jobs.listActiveBackground();
+		if (!active.length) {
+			ui.notify(NO_ACTIVE_JOBS, "info");
+			return;
+		}
+		const stopping = stoppableJobs();
+		const pending = active.map((job) => jobs.cancel(job.id));
+		noteUserCancellation(stopping);
+		const settled = await Promise.allSettled(pending);
+		const failures = settled.flatMap((result, index) =>
+			result.status === "rejected" ? [`${active[index].id}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`] : []);
+		const cancelled = settled.filter((result) => result.status === "fulfilled" && result.value.disposition !== "already-terminal").length;
+		const message = `Cancelled ${cancelled} subagent job${cancelled === 1 ? "" : "s"}; file edits are not undone.`;
+		ui.notify(failures.length ? `${message}\nFailed to cancel:\n${failures.join("\n")}` : message, failures.length ? "error" : "info");
+	};
 
 	const flushPendingDeliveries = () => {
 		if (!runtimeAlive || runtimeContext?.isIdle?.() !== true) return;
@@ -175,6 +208,18 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 			backgroundUI = new BackgroundUI(ctx.ui);
 			const ownedJobs = jobs;
 			unsubscribeBackground = jobs.subscribe(() => backgroundUI?.update(ownedJobs.listActiveBackground()));
+			unsubscribeInput = ctx.ui.onTerminalInput?.(createDoubleEscape({
+				isActive: () => stoppableJobs().length > 0,
+				isEditorReady: () => backgroundUI?.isEditorReady() ?? false,
+				onDoubleEscape: () => {
+					const count = stoppableJobs().length;
+					ctx.ui.notify(`Stopping ${count} subagent job${count === 1 ? "" : "s"}…`, "info");
+					cancelAll({ notify: (text: string, type: any) => { if (runtimeAlive && jobs === ownedJobs) ctx.ui.notify(text, type); } })
+						.catch((error) => {
+							if (runtimeAlive && jobs === ownedJobs) ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+						});
+				},
+			}));
 		} else if (ctx.mode === "rpc" && ctx.hasUI && typeof ctx.ui?.setWidget === "function") {
 			const ownedJobs = jobs;
 			const status = new RpcStatusWidget(ctx.ui, () => ownedJobs.listActiveBackground());
@@ -205,6 +250,8 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 		runtimeContext = undefined;
 		unsubscribeBackground?.();
 		unsubscribeBackground = undefined;
+		unsubscribeInput?.();
+		unsubscribeInput = undefined;
 		backgroundUI?.dispose();
 		backgroundUI = undefined;
 		rpcStatus?.dispose();
@@ -219,7 +266,7 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(activeJobsText(), "info");
 				return;
 			}
-			await showJobPicker(ctx, jobs, commandUIAbort.signal);
+			await showJobPicker(ctx, jobs, commandUIAbort.signal, (job) => noteUserCancellation([job]));
 		},
 	});
 	pi.registerCommand("subagent-cancel", {
@@ -231,21 +278,14 @@ export default function minimalSubagentExtension(pi: ExtensionAPI) {
 				return;
 			}
 			if (id === "all") {
-				const active = jobs.listActiveBackground();
-				if (!active.length) {
-					ctx.ui.notify(NO_ACTIVE_JOBS, "info");
-					return;
-				}
-				const settled = await Promise.allSettled(active.map((job) => jobs.cancel(job.id)));
-				const failures = settled.flatMap((result, index) =>
-					result.status === "rejected" ? [`${active[index].id}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`] : []);
-				const cancelled = settled.filter((result) => result.status === "fulfilled" && result.value.disposition !== "already-terminal").length;
-				const message = `Cancelled ${cancelled} subagent job${cancelled === 1 ? "" : "s"}; file edits are not undone.`;
-				ctx.ui.notify(failures.length ? `${message}\nFailed to cancel:\n${failures.join("\n")}` : message, failures.length ? "error" : "info");
+				await cancelAll(ctx.ui);
 				return;
 			}
 			try {
-				const { disposition } = await jobs.cancel(id);
+				const stopping = stoppableJobs().filter((job) => job.id === id);
+				const cancellation = jobs.cancel(id);
+				noteUserCancellation(stopping);
+				const { disposition } = await cancellation;
 				const message = disposition === "cancelled"
 					? `Subagent job ${id} cancelled; file edits are not undone.`
 					: disposition === "already-cancelling"
