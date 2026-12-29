@@ -54,14 +54,12 @@ model-selection guidance.
 
 ## Background execution and controls
 
-Interactive TUI calls run in the background unless `async: false` is explicit.
-Omit `async` whenever meaningful independent parent work remains. Use
-`async: false` only when the next parent action requires the child result and no
-meaningful independent work remains:
+In the TUI, every call runs in the background and the model is not offered an
+`async` parameter. When the next step depends on a child, the parent ends its turn
+and the completion resumes it:
 
 ```ts
 subagent({ tasks: [{ agent: "scout", task: "Map the auth flow" }] })
-subagent({ tasks: [{ agent: "reviewer", task: "Review the diff" }], async: false })
 subagent({ action: "status" })
 subagent({ action: "status", id: "<exact-job-id>" })
 subagent({ action: "cancel", id: "<exact-job-id>" })
@@ -82,7 +80,7 @@ instructions.
 
 | Pi mode | Omitted `async` | `async: true` | `async: false` |
 |---|---|---|---|
-| TUI | Background receipt | Background receipt | Blocking result |
+| TUI (parameter not offered) | Background receipt | Background receipt | Background receipt |
 | RPC | Blocking result | Background receipt | Blocking result |
 | Print / JSON | Blocking result | Rejected before launch | Blocking result |
 

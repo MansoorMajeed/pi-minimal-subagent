@@ -75,7 +75,7 @@ function registeredRuntime() {
 		else process.env[CHILD_MARKER] = previous;
 	}
 	assert.ok(tool);
-	return { tool, handlers, commands, messages, renderers };
+	return { get tool() { return tool; }, handlers, commands, messages, renderers };
 }
 
 function registeredTool(): any {
@@ -120,18 +120,34 @@ test("tool schema accepts an optional concise task label", () => {
 	assert.equal(taskProperties.label.description, "Concise display goal (e.g. 'Implement refresh-token rotation')");
 });
 
-test("tool guidance reserves blocking for immediately dependent work", () => {
-	const tool = registeredTool();
-	assert.match(tool.description, /omit `?async`?.*independent parent work/i);
-	assert.match(tool.description, /async:false only when.*requires the child result.*no meaningful independent work/i);
+test("the TUI tool offers no execution choice while other modes keep async", async () => {
+	const inMode = async (mode: string) => {
+		const runtime = registeredRuntime();
+		await runtime.handlers.get("session_start")?.[0]?.({ reason: "startup" }, { mode, sessionManager: { getSessionId: () => "schema" }, ui: {} });
+		return runtime.tool;
+	};
+	const tui = await inMode("tui");
+	assert.equal("async" in tui.parameters.properties, false);
+	assert.ok(tui.parameters.properties.tasks);
+	assert.doesNotMatch(tui.description, /async|blocking|RPC/i);
+	assert.match(tui.description, /always run in the background.*even when your next step needs the result.*end your turn/i);
+	for (const mode of ["rpc", "print", "json"]) {
+		const tool = await inMode(mode);
+		assert.ok(tool.parameters.properties.async);
+		assert.match(tool.description, /RPC mode, pass async:true/);
+	}
 });
 
-test("tool call header labels background and blocking execution", () => {
+test("tool call header reports how the call actually ran", () => {
 	const tool = registeredTool();
-	const background = tool.renderCall({ tasks: [{ agent: "scout" }] }, fakeTheme()).render(80).join("\n");
-	const blocking = tool.renderCall({ tasks: [{ agent: "scout" }], async: false }, fakeTheme()).render(80).join("\n");
-	assert.match(background, /\[background\]/i);
-	assert.match(blocking, /\[blocking\]/i);
+	const header = (args: any, state = {}) => tool.renderCall({ tasks: [{ agent: "scout" }], ...args }, fakeTheme(), { state });
+	assert.match(header({}).render(80).join("\n"), /\[background\]/);
+	assert.match(header({ async: false }).render(80).join("\n"), /\[blocking\]/);
+	const state = {};
+	const overridden = header({ async: false }, state);
+	const details = { runDir: "/tmp/run", jobId: "job", backgroundReceipt: true, activities: [createActivity("scout")] };
+	tool.renderResult({ content: [], details }, { expanded: false, isPartial: false }, fakeTheme(), { state });
+	assert.match(overridden.render(80).join("\n"), /\[background\]/);
 });
 
 test("agent discovery includes the active guide without changing the tool description", { concurrency: false }, async () => {
@@ -298,7 +314,7 @@ test("expanded rendering exposes full tasks while running and preserves complete
 	assert.match(completedText, /completed child output/);
 });
 
-test("TUI defaults to background while non-TUI defaults to blocking and rejects explicit async", { concurrency: false }, async () => {
+test("TUI always runs in the background while non-TUI defaults to blocking and rejects explicit async", { concurrency: false }, async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-minsub-async-matrix-"));
 	const oldPath = process.env.PATH;
 	const binDir = fakePi(dir, `const message={role:"assistant",content:[{type:"text",text:"done"}]}; setTimeout(() => process.stdout.write(JSON.stringify({type:"agent_end",messages:[message]})+"\\n"), 80);`);
@@ -316,7 +332,9 @@ test("TUI defaults to background while non-TUI defaults to blocking and rejects 
 		assert.equal(receipt.details.results, undefined);
 		assert.equal(receipt.details.backgroundReceipt, true);
 
-		const blocking = await tool.execute("blocking-call", { tasks: [{ agent: "worker", task: "blocking" }], async: false }, undefined, undefined, ctx("tui"));
+		const overridden = await tool.execute("overridden-call", { tasks: [{ agent: "worker", task: "overridden" }], async: false }, undefined, undefined, ctx("tui"));
+		assert.equal(overridden.details.backgroundReceipt, true);
+		const blocking = await tool.execute("blocking-call", { tasks: [{ agent: "worker", task: "blocking" }], async: false }, undefined, undefined, ctx("rpc"));
 		assert.match(blocking.content[0].text, /worker — ok/i);
 		const printDefault = await tool.execute("print-call", { tasks: [{ agent: "worker", task: "print" }] }, undefined, undefined, ctx("print"));
 		assert.match(printDefault.content[0].text, /worker — ok/i);
@@ -672,7 +690,7 @@ test("session replacement warns without cancelling until committed shutdown", { 
 	}
 });
 
-test("background completion delivers one goal-attributed follow-up while blocking calls and cancellation do not", { concurrency: false }, async () => {
+test("background completion delivers one goal-attributed follow-up while model cancellation does not", { concurrency: false }, async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-minsub-async-delivery-"));
 	const oldPath = process.env.PATH;
 	const binDir = fakePi(dir, `const task=process.argv.at(-1); if(task.includes("long")) setTimeout(()=>{},1_000); else { const text=task.includes("failure")?"":"answer"; const message={role:"assistant",content:text?[{type:"text",text}]:[]}; process.stdout.write(JSON.stringify({type:"agent_end",messages:[message]})+"\\n"); process.exit(task.includes("failure")?1:0); }`);
@@ -698,8 +716,6 @@ test("background completion delivers one goal-attributed follow-up while blockin
 		assert.deepEqual(messages[0].message.details.activities.map((item: any) => item.task), ["first", "failure"]);
 		assert.ok(renderers.has("minimal-subagent-complete"));
 
-		await tool.execute("blocking", { tasks: [{ agent: "worker", task: "blocking" }], async: false }, undefined, undefined, ctx);
-		assert.equal(messages.length, 1);
 		const cancelled = await tool.execute("cancelled", { tasks: [{ agent: "worker", task: "long" }] }, undefined, undefined, ctx);
 		await tool.execute("cancel", { action: "cancel", id: cancelled.details.jobId }, undefined, undefined, ctx);
 		await new Promise((resolve) => setTimeout(resolve, 20));
